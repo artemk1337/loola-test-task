@@ -277,6 +277,36 @@ class AgentTests(unittest.TestCase):
         self.assertIn("report.txt", assistant["content"])
         self.assertEqual(assistant["tool_calls"], [write])
 
+    def test_final_request_uses_available_tokens_after_all_turns_are_compacted(self):
+        task = "Generate a report using the sample columns in this order:" + " field" * 510
+        write = tool_call("bash", {"command": "touch report.txt"}, "write")
+        client = Client(reply(calls=[write]), reply("Report written."), reply("finished"))
+        registry = make_registry(Path.cwd())
+
+        with patch.object(registry, "execute", return_value={"ok": True, "exit_code": 0, "output": ""}) as execute:
+            agent = Agent(client, registry, context_window=1024, max_output_tokens=256)
+            self.assertEqual(agent.run(task), "finished")
+
+        execute.assert_called_once_with(write, "lazy", set())
+        self.assertEqual(client.requests[0][2], 256)
+        self.assertEqual(client.requests[1][1], [])
+        messages, _, budget = client.requests[2]
+        self.assertEqual(budget, 242)
+        self.assertEqual(request_size(client.requests[2]), 1024)
+        self.assertIn("Report written.", messages[-1]["content"])
+
+    def test_no_final_request_when_task_and_summary_leave_no_response_room(self):
+        task = "Generate a report using the sample columns in this order:" + " field" * 510
+        write = tool_call("bash", {"command": "touch report.txt"}, "write")
+        client = Client(reply(calls=[write]), reply(" finding" * 255))
+        registry = make_registry(Path.cwd())
+
+        with patch.object(registry, "execute", return_value={"ok": True, "exit_code": 0, "output": ""}):
+            with self.assertRaisesRegex(ContextLimitError, "task and summary leave no room"):
+                Agent(client, registry, context_window=1024, max_output_tokens=256).run(task)
+
+        self.assertEqual(len(client.requests), 2)
+
     def test_server_context_rejection_retries_summary_with_a_smaller_group_batch(self):
         server_limit = 900
         first = tool_call("bash", {"command": "cat first.log"}, "1")

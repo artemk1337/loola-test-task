@@ -82,9 +82,17 @@ class Agent:
             recovered_overflow = False
             while True:
                 messages = self._history(prefix, summary, completed)
-                if self._fits(messages, self.schemas, self.max_output_tokens):
+                response_budget = self.max_output_tokens
+                fits = self._fits(messages, self.schemas, response_budget)
+                if not fits and summary and not completed:
+                    response_budget = self._remaining_context_tokens(messages, self.schemas)
+                    if response_budget <= 0:
+                        raise ContextLimitError("The original task and summary leave no room for a model response.")
+                    fits = True
+
+                if fits:
                     try:
-                        reply = self.client.complete(messages, self.schemas, max_tokens=self.max_output_tokens)
+                        reply = self.client.complete(messages, self.schemas, max_tokens=response_budget)
                         break
                     except ContextLengthExceeded as error:
                         if recovered_overflow or self.mode == "baseline" or not completed:
@@ -126,7 +134,10 @@ class Agent:
         return messages
 
     def _fits(self, messages: list[dict], tools: list[dict], response_budget: int) -> bool:
-        return count_tokens({"messages": messages, "tools": tools}) + response_budget <= self.context_window
+        return response_budget <= self._remaining_context_tokens(messages, tools)
+
+    def _remaining_context_tokens(self, messages: list[dict], tools: list[dict]) -> int:
+        return self.context_window - count_tokens({"messages": messages, "tools": tools})
 
     def _compact(self, prompt: str, summary: str, turns: list[list[dict]]) -> tuple[str, int]:
         if not turns:
