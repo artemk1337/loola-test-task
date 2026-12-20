@@ -233,6 +233,50 @@ class AgentTests(unittest.TestCase):
         self.assertFalse(second["ok"])
         self.assertEqual(second["exit_code"], 7)
 
+    def test_compaction_clips_long_command_arguments_only_in_the_summary_copy(self):
+        task = "Generate a report using the sample columns in this order:" + " field" * 480
+        command = "printf '%s' '" + " value" * 205 + "' > report.txt"
+        write = tool_call("bash", {"command": command}, "write")
+        result = {"ok": True, "exit_code": 0, "output": ""}
+        client = Client(reply(calls=[write]), reply("Report written."), reply("finished"))
+        registry = make_registry(Path.cwd())
+
+        with patch.object(registry, "execute", return_value=result) as execute:
+            agent = Agent(client, registry, context_window=1024, max_output_tokens=256)
+            self.assertEqual(agent.run(task), "finished")
+
+        execute.assert_called_once_with(write, "lazy", set())
+        self.assertEqual(json.loads(write["function"]["arguments"]), {"command": command})
+        self.assertLessEqual(request_size(client.requests[1]), 1024)
+        self.assertLessEqual(request_size(client.requests[2]), 1024)
+        payload = json.loads(client.requests[1][0][1]["content"])
+        summary_call = payload["messages"][0]["tool_calls"][0]
+        self.assertEqual(summary_call["id"], "write")
+        self.assertEqual(summary_call["function"]["name"], "bash")
+        args = json.loads(summary_call["function"]["arguments"])
+        self.assertTrue(args["clipped"])
+        self.assertIn("printf", args["preview"])
+        self.assertIn("report.txt", args["preview"])
+        summary_result = payload["messages"][1]
+        self.assertEqual(summary_result["tool_call_id"], "write")
+        self.assertEqual(json.loads(summary_result["content"]), result)
+
+    def test_compaction_clips_long_assistant_content_without_changing_tool_arguments(self):
+        task = "Generate a report using the sample columns in this order:" + " field" * 480
+        write = tool_call("bash", {"command": "touch report.txt"}, "write")
+        reply_text = "Preparing the report." + " finding" * 205 + " Output file: report.txt."
+        client = Client(reply(reply_text, [write]), reply("Report written."), reply("finished"))
+        registry = Registry(results={"bash": {"ok": True, "output": ""}})
+
+        agent = Agent(client, registry, context_window=1024, max_output_tokens=256)
+        self.assertEqual(agent.run(task), "finished")
+
+        payload = json.loads(client.requests[1][0][1]["content"])
+        assistant = payload["messages"][0]
+        self.assertIn("[clipped]", assistant["content"])
+        self.assertIn("report.txt", assistant["content"])
+        self.assertEqual(assistant["tool_calls"], [write])
+
     def test_server_context_rejection_retries_summary_with_a_smaller_group_batch(self):
         server_limit = 900
         first = tool_call("bash", {"command": "cat first.log"}, "1")

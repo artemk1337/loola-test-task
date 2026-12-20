@@ -2,7 +2,7 @@ import json
 from typing import Protocol
 
 from .client import ClientError, ContextLengthExceeded
-from .tokens import count_tokens, to_json, truncate_tokens
+from .tokens import count_tokens, excerpt_tokens, to_json, truncate_tokens
 from .tools import CLIPPED, ToolRegistry, failure
 
 
@@ -181,7 +181,21 @@ class Agent:
         return text, count
 
     def _trim_summary_turn(self, turn: list[dict], limit: int) -> list[dict]:
-        trimmed = turn[:1]
+        reply = turn[0].copy()
+        if reply.get("content"):
+            reply["content"] = excerpt_tokens(reply["content"], limit)
+        calls = []
+        for call in reply["tool_calls"]:
+            function = call["function"]
+            arguments = function["arguments"]
+            excerpt = excerpt_tokens(arguments, limit)
+            if excerpt != arguments:
+                arguments = to_json({"preview": excerpt, "clipped": True})
+                call = {**call, "function": {**function, "arguments": arguments}}
+            calls.append(call)
+        reply["tool_calls"] = calls
+
+        trimmed = [reply]
         for message in turn[1:]:
             if count_tokens(message["content"]) <= limit:
                 trimmed.append(message)
