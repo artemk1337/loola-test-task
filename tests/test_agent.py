@@ -24,6 +24,11 @@ def tool_call(name, arguments, call_id):
     }
 
 
+def request_size(request):
+    messages, tools, max_tokens = request
+    return count_tokens({"messages": messages, "tools": tools}) + max_tokens
+
+
 class Client:
     def __init__(self, *responses):
         self.responses = list(responses)
@@ -201,6 +206,87 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(len(payload["messages"]), 2)
         recent = [msg["tool_call_id"] for msg in client.requests[4][0] if msg["role"] == "tool"]
         self.assertEqual(recent, ["1", "2"])
+
+    def test_compacts_group_with_several_large_tool_results(self):
+        calls = [tool_call("bash", {"command": f"cat {name}.log"}, name) for name in ("first", "second")]
+        client = Client(reply(calls=calls), reply("Inspected both logs."), reply("finished"))
+        registry = make_registry(Path.cwd())
+        results = [
+            {"ok": True, "output": " log" * 401},
+            {"ok": False, "error": "command_failed", "exit_code": 7, "output": " log" * 401},
+        ]
+        with patch.object(registry, "execute", side_effect=results) as execute:
+            agent = Agent(client, registry, context_window=1024, max_output_tokens=256)
+            self.assertEqual(agent.run("Inspect the two build logs."), "finished")
+
+        self.assertEqual(execute.call_count, 2)
+        summary_request = client.requests[1]
+        self.assertLessEqual(request_size(summary_request), 1024)
+        payload = json.loads(summary_request[0][1]["content"])
+        self.assertEqual(payload["messages"][0]["tool_calls"], calls)
+        messages = payload["messages"][1:]
+        self.assertEqual([message["tool_call_id"] for message in messages], ["first", "second"])
+        first, second = [json.loads(message["content"]) for message in messages]
+        self.assertIn("[output clipped]", first["output"])
+        self.assertIn("[output clipped]", second["output"])
+        self.assertTrue(first["ok"])
+        self.assertFalse(second["ok"])
+        self.assertEqual(second["exit_code"], 7)
+
+    def test_server_context_rejection_retries_summary_with_a_smaller_group_batch(self):
+        server_limit = 900
+        first = tool_call("bash", {"command": "cat first.log"}, "1")
+        second = tool_call("bash", {"command": "cat second.log"}, "2")
+        client = Client(
+            reply(calls=[first]),
+            reply(calls=[second]),
+            ContextLengthExceeded("conversation too long"),
+            ContextLengthExceeded("summary too long"),
+            reply("The first log was read."),
+            reply("finished"),
+        )
+        registry = make_registry(Path.cwd())
+        with patch.object(registry, "execute", return_value={"ok": True, "output": " log" * 280}) as execute:
+            agent = Agent(client, registry, context_window=1400, max_output_tokens=256, keep_turns=0)
+            self.assertEqual(agent.run("Inspect the logs and report the result."), "finished")
+
+        self.assertEqual(execute.call_count, 2)
+        large, small = client.requests[3:5]
+        self.assertGreater(request_size(large), server_limit)
+        self.assertLessEqual(request_size(small), server_limit)
+        self.assertLessEqual(request_size(client.requests[5]), server_limit)
+        payload = json.loads(small[0][1]["content"])
+        self.assertEqual(payload["messages"][0]["tool_calls"], [first])
+        self.assertEqual(client.requests[5][0][-1]["tool_call_id"], "2")
+
+    def test_summary_rejection_reduces_tool_output_with_bounded_attempts(self):
+        client = Client(
+            reply(calls=[tool_call("bash", {"command": "cat build.log"}, "1")]),
+            ContextLengthExceeded("conversation too long"),
+            ContextLengthExceeded("original summary too long"),
+            ContextLengthExceeded("reduced summary too long"),
+            ContextLengthExceeded("smallest attempted summary too long"),
+        )
+        registry = Registry(results={"bash": {"ok": True, "output": " log" * 420}})
+        with self.assertRaisesRegex(CompactionError, "rejected the reduced history summaries"):
+            Agent(client, registry, context_window=1400, max_output_tokens=256).run("Read the build log.")
+
+        summaries = client.requests[2:]
+        self.assertEqual(len(summaries), 3)
+        sizes = [request_size(request) for request in summaries]
+        self.assertGreater(sizes[0], sizes[1])
+        self.assertGreater(sizes[1], sizes[2])
+        self.assertEqual(len(registry.invocations), 1)
+
+    def test_summary_rejection_does_not_resend_an_unchanged_request(self):
+        client = Client(
+            reply(calls=[tool_call("bash", {"command": "x"}, "1")]),
+            ContextLengthExceeded("conversation too long"),
+            ContextLengthExceeded("summary too long"),
+        )
+        with self.assertRaisesRegex(CompactionError, "rejected the smallest history summary request"):
+            Agent(client, Registry()).run("task")
+        self.assertEqual(len(client.requests), 3)
 
     def test_server_context_rejection_compacts_and_retries_without_replaying_tools(self):
         client = Client(

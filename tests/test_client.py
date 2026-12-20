@@ -2,6 +2,7 @@ import io
 import json
 import unittest
 from email.utils import formatdate
+from http.client import IncompleteRead
 from unittest.mock import patch
 from urllib.error import HTTPError
 
@@ -52,6 +53,52 @@ class ChatClientTests(unittest.TestCase):
         self.assertEqual(result, {"role": "assistant", "content": "ok"})
         self.assertEqual(urlopen.call_count, 2)
         self.assertEqual(self.sleeps, [0.5])
+
+    @patch("loola.client.urlopen")
+    def test_retries_incomplete_read_then_succeeds_and_closes_response(self, urlopen):
+        class InterruptedResponse:
+            closed = False
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                self.closed = True
+
+            def read(self):
+                raise IncompleteRead(b'{"choices":')
+
+        interrupted = InterruptedResponse()
+        urlopen.side_effect = [interrupted, response_for({"choices": [{"message": {"role": "assistant", "content": "ok"}}]})]
+
+        result = self.client.complete([], None, max_tokens=10)
+
+        self.assertEqual(result, {"role": "assistant", "content": "ok"})
+        self.assertTrue(interrupted.closed)
+        self.assertEqual(urlopen.call_count, 2)
+        self.assertEqual(self.sleeps, [0.5])
+
+    @patch("loola.client.urlopen")
+    def test_incomplete_read_exhaustion_is_terminal(self, urlopen):
+        client = ChatClient("https://example.test/v1", "secret", "model-x", attempts=2, sleep=self.sleeps.append)
+        urlopen.side_effect = IncompleteRead(b"partial")
+
+        with self.assertRaisesRegex(ClientError, "after 2 attempts"):
+            client.complete([], None, max_tokens=10)
+
+        self.assertEqual(urlopen.call_count, 2)
+        self.assertEqual(self.sleeps, [0.5])
+
+    @patch("loola.client.urlopen")
+    def test_incomplete_read_retry_budget_exhaustion_is_terminal(self, urlopen):
+        client = ChatClient("https://example.test/v1", "secret", "model-x", max_retry_wait=0, sleep=self.sleeps.append)
+        urlopen.side_effect = IncompleteRead(b"partial")
+
+        with self.assertRaisesRegex(ClientError, "budget"):
+            client.complete([], None, max_tokens=10)
+
+        urlopen.assert_called_once()
+        self.assertEqual(self.sleeps, [])
 
     @patch("loola.client.urlopen")
     def test_transient_exhaustion_is_terminal(self, urlopen):

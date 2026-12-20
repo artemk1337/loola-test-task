@@ -4,7 +4,7 @@ import json
 import math
 import time
 from email.utils import parsedate_to_datetime
-from http.client import HTTPException
+from http.client import HTTPException, IncompleteRead
 from typing import Callable, Optional
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -80,7 +80,7 @@ class ChatClient:
                         raise ClientError(f"Chat API returned HTTP {status} after {self.attempts} attempts.") from None
                     if error.headers is not None:
                         retry_after = self._retry_after(error.headers.get("Retry-After"))
-            except OSError:
+            except (OSError, IncompleteRead):
                 if attempt + 1 == self.attempts:
                     raise ClientError(f"Chat API network request failed after {self.attempts} attempts.") from None
 
