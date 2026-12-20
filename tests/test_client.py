@@ -1,10 +1,11 @@
 import io
 import json
 import unittest
+from email.utils import formatdate
 from unittest.mock import patch
 from urllib.error import HTTPError
 
-from loola.client import ChatClient, ClientError
+from loola.client import ChatClient, ClientError, ContextLengthExceeded
 
 
 def response_for(value):
@@ -54,11 +55,13 @@ class ChatClientTests(unittest.TestCase):
 
     @patch("loola.client.urlopen")
     def test_transient_exhaustion_is_terminal(self, urlopen):
-        urlopen.side_effect = HTTPError("https://example.test", 429, "busy", {}, io.BytesIO())
+        bodies = [io.BytesIO() for _ in range(3)]
+        urlopen.side_effect = [HTTPError("https://example.test", 429, "busy", {}, body) for body in bodies]
         with self.assertRaises(ClientError):
             self.client.complete([], None, max_tokens=10)
         self.assertEqual(urlopen.call_count, 3)
         self.assertEqual(self.sleeps, [0.5, 1.0])
+        self.assertTrue(all(body.closed for body in bodies))
 
     @patch("loola.client.urlopen")
     def test_auth_error_is_not_retried(self, urlopen):
@@ -67,6 +70,49 @@ class ChatClientTests(unittest.TestCase):
             self.client.complete([], None, max_tokens=10)
         urlopen.assert_called_once()
         self.assertEqual(self.sleeps, [])
+
+    @patch("loola.client.urlopen")
+    def test_context_length_structured_error_has_specific_exception(self, urlopen):
+        body = io.BytesIO(b'{"error":{"code":"context_length_exceeded"}}')
+        urlopen.side_effect = HTTPError("https://example.test", 400, "bad", {}, body)
+        with self.assertRaises(ContextLengthExceeded):
+            self.client.complete([], None, max_tokens=10)
+        self.assertTrue(body.closed)
+        urlopen.assert_called_once()
+
+    @patch("loola.client.urlopen")
+    def test_ordinary_bad_request_stays_terminal_without_body_leak(self, urlopen):
+        urlopen.side_effect = HTTPError("https://example.test", 400, "bad", {}, io.BytesIO(b"secret response"))
+        with self.assertRaisesRegex(ClientError, "HTTP 400") as caught:
+            self.client.complete([], None, max_tokens=10)
+        self.assertNotIn("secret", str(caught.exception))
+        urlopen.assert_called_once()
+
+    @patch("loola.client.urlopen")
+    def test_retry_after_numeric_is_honored(self, urlopen):
+        urlopen.side_effect = [HTTPError("https://example.test", 429, "busy", {"Retry-After": "3.25"}, io.BytesIO()), response_for({"choices": [{"message": {"role": "assistant", "content": "ok"}}]})]
+        self.client.complete([], None, max_tokens=10)
+        self.assertEqual(self.sleeps, [3.25])
+
+    @patch("loola.client.time.time", return_value=1000)
+    @patch("loola.client.urlopen")
+    def test_retry_after_http_date_is_honored(self, urlopen, _now):
+        urlopen.side_effect = [HTTPError("https://example.test", 429, "busy", {"Retry-After": formatdate(1007, usegmt=True)}, io.BytesIO()), response_for({"choices": [{"message": {"role": "assistant", "content": "ok"}}]})]
+        self.client.complete([], None, max_tokens=10)
+        self.assertEqual(self.sleeps, [7.0])
+
+    @patch("loola.client.urlopen")
+    def test_invalid_retry_after_uses_backoff_and_budget_exhaustion_fails(self, urlopen):
+        urlopen.side_effect = [HTTPError("https://example.test", 429, "busy", {"Retry-After": "nan"}, io.BytesIO()), response_for({"choices": [{"message": {"role": "assistant", "content": "ok"}}]})]
+        self.client.complete([], None, max_tokens=10)
+        self.assertEqual(self.sleeps, [0.5])
+
+        self.sleeps.clear()
+        client = ChatClient("https://example.test/v1", "secret", "model-x", attempts=3, max_retry_wait=1, sleep=self.sleeps.append)
+        urlopen.side_effect = [HTTPError("https://example.test", 429, "busy", {"Retry-After": "1"}, io.BytesIO()), HTTPError("https://example.test", 429, "busy", {"Retry-After": "0.5"}, io.BytesIO())]
+        with self.assertRaisesRegex(ClientError, "budget"):
+            client.complete([], None, max_tokens=10)
+        self.assertEqual(self.sleeps, [1.0])
 
     @patch("loola.client.urlopen")
     def test_malformed_response_is_not_retried(self, urlopen):

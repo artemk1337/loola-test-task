@@ -1,7 +1,10 @@
 """Small OpenAI-compatible chat completions client."""
 
 import json
+import math
 import time
+from email.utils import parsedate_to_datetime
+from http.client import HTTPException
 from typing import Callable, Optional
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -9,6 +12,10 @@ from urllib.request import Request, urlopen
 
 class ClientError(RuntimeError):
     """A terminal request or response error from the chat API."""
+
+
+class ContextLengthExceeded(ClientError):
+    """The request exceeded the model's context limit."""
 
 
 class ChatClient:
@@ -20,15 +27,19 @@ class ChatClient:
         *,
         timeout: float = 60,
         attempts: int = 3,
+        max_retry_wait: float = 30.0,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         if attempts < 1:
             raise ValueError("attempts must be at least 1")
+        if not math.isfinite(max_retry_wait) or max_retry_wait < 0:
+            raise ValueError("max_retry_wait must be finite and non-negative")
         self.api_base = api_base.rstrip("/")
         self.api_key = api_key
         self.model = model
         self.timeout = timeout
         self.attempts = attempts
+        self.max_retry_wait = max_retry_wait
         self.sleep = sleep
 
     def complete(self, messages: list[dict], tools: Optional[list[dict]], *, max_tokens: int) -> dict:
@@ -51,23 +62,62 @@ class ChatClient:
             method="POST",
         )
 
+        remaining_wait = self.max_retry_wait
         for attempt in range(self.attempts):
+            retry_after = None
             try:
                 with urlopen(request, timeout=self.timeout) as response:
                     raw = response.read()
                 return self._normalize(raw)
             except HTTPError as error:
-                retryable = error.code == 429 or error.code in (500, 502, 503, 504)
-                if not retryable:
-                    raise ClientError(f"Chat API returned HTTP {error.code}.") from None
-                if attempt + 1 == self.attempts:
-                    raise ClientError(f"Chat API returned HTTP {error.code} after {self.attempts} attempts.") from None
+                with error:
+                    status = error.code
+                    if status in (400, 413) and self._is_context_length_error(error):
+                        raise ContextLengthExceeded("Chat API request exceeded the context length.") from None
+                    if status not in (429, 500, 502, 503, 504):
+                        raise ClientError(f"Chat API returned HTTP {status}.") from None
+                    if attempt + 1 == self.attempts:
+                        raise ClientError(f"Chat API returned HTTP {status} after {self.attempts} attempts.") from None
+                    if error.headers is not None:
+                        retry_after = self._retry_after(error.headers.get("Retry-After"))
             except OSError:
                 if attempt + 1 == self.attempts:
                     raise ClientError(f"Chat API network request failed after {self.attempts} attempts.") from None
 
-            self.sleep(min(0.5 * (2 ** attempt), 2.0))
+            delay = max(0.5 * 2 ** min(attempt, 2), retry_after or 0.0)
+            if delay > remaining_wait:
+                raise ClientError("Chat API retry wait budget exceeded.")
+            remaining_wait -= delay
+            self.sleep(delay)
         raise ClientError("chat API request failed")
+
+    @staticmethod
+    def _is_context_length_error(error: HTTPError) -> bool:
+        try:
+            envelope = json.loads(error.read(8192))
+        except (OSError, ValueError, HTTPException):
+            return False
+        details = envelope.get("error") if isinstance(envelope, dict) else None
+        return isinstance(details, dict) and details.get("code") == "context_length_exceeded"
+
+    @staticmethod
+    def _retry_after(value: Optional[str]) -> Optional[float]:
+        if value is None:
+            return None
+        try:
+            delay = float(value)
+            if math.isfinite(delay) and delay >= 0:
+                return delay
+            return None
+        except (TypeError, ValueError):
+            try:
+                date = parsedate_to_datetime(value)
+                if date.tzinfo is None:
+                    return None
+                delay = date.timestamp() - time.time()
+                return max(0.0, delay) if math.isfinite(delay) else None
+            except (TypeError, ValueError, OverflowError):
+                return None
 
     @staticmethod
     def _normalize(raw: bytes) -> dict:

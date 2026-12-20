@@ -1,10 +1,12 @@
 import json
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from loola.agent import Agent, AgentError, CompactionError, ContextLimitError, TurnLimitError
-from loola.client import ClientError
+from loola.client import ClientError, ContextLengthExceeded
 from loola.tokens import count_tokens
+from loola.tools import make_registry
 
 
 def reply(content=None, calls=None):
@@ -169,6 +171,75 @@ class AgentTests(unittest.TestCase):
             self.assertEqual(len(client.requests), 2)
             self.assertEqual(client.requests[1][1], [])
 
+    def test_compacts_first_completed_turn_when_recent_history_is_too_large(self):
+        client = Client(
+            reply(calls=[tool_call("bash", {"command": "cat build.log"}, "facts")]),
+            reply("The build completed."),
+            reply("finished"),
+        )
+        registry = make_registry(Path.cwd())
+        with patch.object(registry, "execute", return_value={"ok": True, "output": " log" * 504}) as execute:
+            agent = Agent(client, registry, context_window=1024, max_output_tokens=256)
+            self.assertEqual(agent.run("Inspect the build log."), "finished")
+
+        execute.assert_called_once()
+        summary_request, tools, _ = client.requests[1]
+        self.assertEqual(tools, [])
+        payload = json.loads(summary_request[1]["content"])
+        self.assertEqual(payload["task"], "Inspect the build log.")
+        self.assertEqual(payload["messages"][1]["tool_call_id"], "facts")
+        self.assertIn("The build completed.", client.requests[2][0][-1]["content"])
+
+    def test_compaction_prefers_to_keep_recent_turns(self):
+        responses = [reply(calls=[tool_call("bash", {"command": "x"}, str(i))]) for i in range(3)]
+        client = Client(*responses, reply("first step"), reply("finished"))
+        with patch.object(Agent, "_fits", side_effect=[True, True, True, False, True, True]):
+            self.assertEqual(Agent(client, Registry()).run("task"), "finished")
+
+        payload = json.loads(client.requests[3][0][-1]["content"])
+        self.assertEqual(payload["messages"][1]["tool_call_id"], "0")
+        self.assertEqual(len(payload["messages"]), 2)
+        recent = [msg["tool_call_id"] for msg in client.requests[4][0] if msg["role"] == "tool"]
+        self.assertEqual(recent, ["1", "2"])
+
+    def test_server_context_rejection_compacts_and_retries_without_replaying_tools(self):
+        client = Client(
+            reply(calls=[tool_call("bash", {"command": "x"}, "1")]),
+            ContextLengthExceeded("overflow"),
+            reply("First step completed."),
+            reply("finished"),
+        )
+        registry = Registry()
+        self.assertEqual(Agent(client, registry).run("Retain the first result."), "finished")
+
+        self.assertEqual(len(registry.invocations), 1)
+        self.assertEqual(client.requests[2][1], [])
+        self.assertEqual(client.requests[0][1], client.requests[3][1])
+        self.assertIn("First step completed.", client.requests[3][0][-1]["content"])
+
+    def test_server_context_rejection_is_retried_at_most_once_per_turn(self):
+        client = Client(
+            reply(calls=[tool_call("bash", {"command": "x"}, str(i)) for i in range(2)]),
+            ContextLengthExceeded("overflow"),
+            reply("Both commands completed."),
+            ContextLengthExceeded("overflow"),
+        )
+        registry = Registry()
+        with self.assertRaisesRegex(ContextLimitError, "chat API rejected"):
+            Agent(client, registry).run("task")
+
+        self.assertEqual(len(client.requests), 4)
+        self.assertEqual(len(registry.invocations), 2)
+
+    def test_baseline_keeps_full_history_when_server_rejects_context(self):
+        client = Client(
+            reply(calls=[tool_call("bash", {"command": "x"}, "1")]),
+            ContextLengthExceeded("overflow"),
+        )
+        with self.assertRaises(ContextLimitError):
+            Agent(client, Registry(), mode="baseline").run("task")
+        self.assertEqual(len(client.requests), 2)
+
     def test_repeated_compaction_carries_summary_and_only_complete_groups(self):
         client = Client(
             reply(calls=[tool_call("bash", {"command": "first"}, "first-id")]),
@@ -185,6 +256,8 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(len(compact_requests), 2)
         first_payload = json.loads(compact_requests[0][0][1]["content"])
         second_payload = json.loads(compact_requests[1][0][1]["content"])
+        self.assertEqual(first_payload["task"], "retain context")
+        self.assertEqual(second_payload["task"], "retain context")
         self.assertEqual(first_payload["previous_summary"], "")
         self.assertEqual(first_payload["messages"][0]["tool_calls"][0]["id"], "first-id")
         self.assertEqual(second_payload["previous_summary"], "Keep the early fact: amber.")
